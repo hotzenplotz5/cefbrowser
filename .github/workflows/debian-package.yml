@@ -71,6 +71,7 @@ jobs:
           payload=$(mktemp -d)
           dpkg-deb -x "$deb" "$payload"
           grep -F -- '--cachePath=/var/lib/cefbrowser/profile/cache' "$payload/usr/lib/systemd/system/cefbrowser.service"
+          grep -F -- '--zoom=1920' "$payload/usr/lib/systemd/system/cefbrowser.service"
           grep -F 'f /var/lib/cefbrowser/_dynamic.js 0640 vdr vdr -' "$payload/usr/lib/tmpfiles.d/cefbrowser.conf"
           dpkg-deb -c "$deb" | grep -F './usr/lib/systemd/system/cefbrowser.service'
 

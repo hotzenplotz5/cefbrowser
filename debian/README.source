@@ -31,3 +31,8 @@ CEF's cache_path must be inside root_cache_path; the service uses
 js/_zoom_level.js resolve into /var/lib/cefbrowser, while packaged static
 assets remain under /usr/lib/cefbrowser. No write permissions on /usr/lib
 are necessary.
+
+The packaged service defaults to Full HD (1920x1080) via --zoom=1920.
+HbbTV applications retain their logical 1280x720 CSS coordinate system;
+CEF renders it with a device scale factor of 1.5. Local systemd overrides
+can still select another supported resolution.

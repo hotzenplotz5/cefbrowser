@@ -1,3 +1,9 @@
+cefbrowser (0.1+git20261128.eb9d327-1~ppa3) UNRELEASED; urgency=medium
+
+  * Start the packaged HbbTV browser at 1920x1080 by default.
+
+ -- hotzenplotz5 <hotzenplotz5@gmx.de>  Fri, 04 Dec 2026 20:00:52 +0100
+
 cefbrowser (0.1+git20261128.eb9d327-1~ppa2) UNRELEASED; urgency=medium
 
   * Keep CEF cache inside root_cache_path to preserve persistent storage.
