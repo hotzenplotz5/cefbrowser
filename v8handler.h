@@ -27,7 +27,7 @@ private:
     void sendMessageToProcess(std::string message, std::vector<std::string>& parameter);
 
     void stopVdrVideo(uint64_t generation);
-    void startVdrVideo(bool mse, bool playerReset);
+    bool startVdrVideo(bool mse, bool playerReset);
 
     IMPLEMENT_REFCOUNTING(V8Handler);
 };
