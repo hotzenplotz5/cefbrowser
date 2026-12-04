@@ -45,7 +45,7 @@ void V8Handler::stopVdrVideo(uint64_t generation) {
     takenOver = false;
 }
 
-void V8Handler::startVdrVideo(bool mse, bool playerReset) {
+bool V8Handler::startVdrVideo(bool mse, bool playerReset) {
     std::lock_guard<std::mutex> lock(videoMutex);
 
     bool reset = playerReset;
@@ -58,10 +58,9 @@ void V8Handler::startVdrVideo(bool mse, bool playerReset) {
     }
 
     if (reset) {
-        vdrClient->ResetVideo(videoInfo, mse);
-    } else {
-        vdrClient->StartVideo(videoInfo, mse);
+        return vdrClient->ResetVideo(videoInfo, mse);
     }
+    return vdrClient->StartVideo(videoInfo, mse);
 }
 
 V8Handler::V8Handler(BrowserParameter bParam) : bParam(bParam)
@@ -123,9 +122,15 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
     };
 
     if (name == "StreamVideo") {
+        if (arguments.empty() || !arg(0)->IsString() ||
+            arg(0)->GetStringValue().ToString().empty()) {
+            retval = CefV8Value::CreateNull();
+            return true;
+        }
+
         videoMse = false;
 
-        if (!arguments.empty()) {
+        {
             const auto& urlParam = arg(0);
             auto url = urlParam.get()->GetStringValue();
 
@@ -183,15 +188,24 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
                 return true;
             }
 
-            // 2. Step call StreamUrl
-            if (!transcoderClient->StreamUrl(url, cookies, referer, userAgent, bParam.browserIp, std::to_string(bParam.browserPort), bParam.vdrIp, std::to_string(bParam.vdrPort), std::to_string(mpdStart))) {
-                // transcoder not available
-                ERROR("Unable to send request to transcoder");
-                retval = CefV8Value::CreateNull(); // javascript sets the error state
+            // Probe prepares the transparent clock video but does not send TS.
+            // Establish the VDR consumer/revision before starting its producer,
+            // otherwise the initial PAT/PMT and reference pictures can be lost.
+            if (!startVdrVideo(false, playerReset)) {
+                transcoderClient->Stop(streamId, "VDR video start failed");
+                vdrClient->StopVideo();
+                ERROR("Unable to prepare VDR video receiver");
+                retval = CefV8Value::CreateNull();
                 return true;
             }
 
-            startVdrVideo(false, playerReset);
+            if (!transcoderClient->StreamUrl(url, cookies, referer, userAgent, bParam.browserIp, std::to_string(bParam.browserPort), bParam.vdrIp, std::to_string(bParam.vdrPort), std::to_string(mpdStart))) {
+                transcoderClient->Stop(streamId, "StreamUrl failed");
+                vdrClient->StopVideo();
+                ERROR("Unable to send request to transcoder");
+                retval = CefV8Value::CreateNull();
+                return true;
+            }
         }
 
         std::string newVideoUrl = "http://localhost/movie/transparent-video-" + bParam.browserIp + "_" + std::to_string(bParam.browserPort) + "-" + std::to_string(now) + ".webm";
@@ -240,7 +254,13 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
             return true;
         }
 
-        startVdrVideo(true, playerReset);
+        if (!startVdrVideo(true, playerReset)) {
+            transcoderClient->Stop(streamId, "VDR MSE video start failed");
+            vdrClient->StopVideo();
+            ERROR("Unable to prepare VDR MSE video receiver");
+            retval = CefV8Value::CreateNull();
+            return true;
+        }
 
         std::string newVideoUrl = "http://localhost/movie/transparent-video-" + bParam.browserIp + "_" + std::to_string(bParam.browserPort) + "-" + std::to_string(now) + ".webm";
         retval = CefV8Value::CreateString(newVideoUrl);
