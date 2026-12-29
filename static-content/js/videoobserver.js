@@ -112,6 +112,7 @@ window.promoteVideoSize = (node) => {
         window.cefVideoFullscreen();
 
         window.hideVideoOverlay();
+        window._vdrHtml5Fullscreen && window._vdrHtml5Fullscreen(node, true);
         window.start_video_quirk_Fullscreen();
     } else {
         let posx = position.x | 0;
@@ -123,6 +124,7 @@ window.promoteVideoSize = (node) => {
         console.log("Video: " + posx + "," + posy + " -> " + posw + " x " + posh);
 
         window.displayVideoOverlay(posx, posy, posw, posh);
+        window._vdrHtml5Fullscreen && window._vdrHtml5Fullscreen(node, false);
         window.stop_video_quirk_Fullscreen();
 
         console.log("window.cefVideoSize()");
@@ -200,7 +202,7 @@ window._vdrBroadcastNodes = new Set();
 // VDR sends new data of the current channel, e.g. a new present programme
 // a channel of setChannel() or createChannelObject(): the DVB triplet, VDR finds the channel
 function _vdrChannelObject(idType, onid, tsid, sid) {
-    return { channelType: 0, idType: idType, onid: onid, tsid: tsid, sid: sid, nid: onid, name: '', longName: '', ccid: '', channelId: '' };
+    return window._vdrChannel({ channelType: 0, idType: idType, onid: onid, tsid: tsid, sid: sid, nid: onid, name: '', longName: '', ccid: '', channelId: '' });
 }
 
 function _vdrSameChannel(a, b) {
@@ -411,6 +413,7 @@ function addStreamEventFunctions(node) {
 
 // video/broadcast: channel information and play state
 function addBroadcastFunctions(node) {
+    window._vdrBroadcastNodes.add(node);
     if (node._vdrBroadcast) {
         return;
     }
@@ -432,7 +435,6 @@ function addBroadcastFunctions(node) {
         console.log("currentChannel: " + e);
     }
 
-    window._vdrBroadcastNodes.add(node);
     addStreamEventFunctions(node);
 
     // 0 = unrealized, 2 = presenting, 3 = stopped
@@ -503,6 +505,29 @@ function addBroadcastFunctions(node) {
         }
     };
 
+    // The neighbour in the channel list of VDR. The success follows with the new channel
+    // (_vdrChannelSwitched).
+    function changeChannel(direction) {
+        let switched = typeof window.cefSetChannel === 'function' &&
+            window.cefSetChannel('', 0, 0, 0, direction);
+
+        if (switched) {
+            node._vdrPendingChannel = true;
+            setState(1);
+        } else {
+            // 10: no other channel, the current one stays
+            _vdrChannelEvent(node, 'ChannelChangeError', null, 10);
+        }
+    }
+
+    node.nextChannel = function () {
+        changeChannel(1);
+    };
+
+    node.prevChannel = function () {
+        changeChannel(-1);
+    };
+
     // createChannelObject(idType, onid, tsid, sid, ...) or (idType, dsd, sid)
     node.createChannelObject = function (idType, a, b, c) {
         if (arguments.length >= 4) {
@@ -516,7 +541,7 @@ function addBroadcastFunctions(node) {
         let list = channel ? [channel] : [];
 
         list.item = (i) => list[i] || null;
-        list.getChannel = (id) => list.find((c) => c.channelId === id) || null;
+        list.getChannel = (id) => list.find((c) => c.ccid === id || c.channelId === id) || null;
         // only the current channel is known, another one is found by VDR at setChannel()
         list.getChannelByTriplet = (onid, tsid, sid) => list.find((c) => c.onid === onid && c.tsid === tsid && c.sid === sid) ||
             _vdrChannelObject(channel ? channel.idType : 12, onid, tsid, sid);
@@ -660,6 +685,41 @@ const _VDR_AV_OBJECT_TYPES = ['video/mpeg4', 'video/mp4', 'audio/mp4', 'audio/mp
             set: function (value) {
                 Object.defineProperty(this, name, { value: value, writable: true, configurable: true, enumerable: true });
             },
+        });
+    });
+})();
+
+// An application inserts a video/broadcast object and uses it at once, e.g. calls
+// bindToCurrentChannel(). The MutationSummary finds the object later: it gets its
+// functions with the first access to one of them.
+(function () {
+    const names = ['bindToCurrentChannel', 'setChannel', 'prevChannel', 'nextChannel', 'release', 'stop',
+        'setFullScreen', 'createChannelObject', 'getChannelConfig', 'currentChannel', 'programmes', 'playState',
+        'addStreamEventListener', 'removeStreamEventListener', 'getComponents', 'getCurrentActiveComponents',
+        'selectComponent', 'unselectComponent', 'COMPONENT_TYPE_VIDEO', 'COMPONENT_TYPE_AUDIO', 'COMPONENT_TYPE_SUBTITLE'];
+
+    names.forEach((name) => {
+        // stop() of an A/V object
+        const other = Object.getOwnPropertyDescriptor(HTMLObjectElement.prototype, name);
+
+        Object.defineProperty(HTMLObjectElement.prototype, name, {
+            configurable: true,
+            get: function () {
+                if (this.type !== 'video/broadcast') {
+                    return other && other.get ? other.get.call(this) : undefined;
+                }
+                // the setup itself asks for the functions
+                if (this._vdrBroadcastSetup) {
+                    return undefined;
+                }
+                this._vdrBroadcastSetup = true;
+                addNodeFunctions(this);
+                addBroadcastFunctions(this);
+                return this[name];
+            },
+            set: function (value) {
+                Object.defineProperty(this, name, { value: value, writable: true, configurable: true, enumerable: true });
+            }
         });
     });
 })();
@@ -812,11 +872,13 @@ function addVideoNodeTypeObject(node, originalUrl) {
         node._vdrEnded = false;
         vdr = new VdrStatus();
         window._vdrActiveMedia = onVdrStatus;
+        node._vdrResetComponents();
         node.playState = _VDR_PLAY_STATES.connecting;
         notifyPlayState();
 
         (async () => {
             let mpdStart = await checkMpd(originalUrl);
+            window._vdrVideoError = undefined;
             let newUrl = window.cefStreamVideo(originalUrl, document.cookie, document.referrer, navigator.userAgent, mpdStart);
             if (!newUrl) {
                 startFailed();
@@ -837,7 +899,8 @@ function addVideoNodeTypeObject(node, originalUrl) {
         if (window._vdrActiveMedia === onVdrStatus) {
             window._vdrActiveMedia = null;
         }
-        node.error = 5;     // content not available
+        // the reason told by the transcoder, or: content not available
+        node.error = window._vdrVideoError === undefined ? 5 : window._vdrVideoError;
         node.playState = _VDR_PLAY_STATES.error;
         notifyPlayState();
     }
@@ -875,8 +938,9 @@ function addVideoNodeTypeObject(node, originalUrl) {
             return false;
         }
 
-        // the application has set a new data, the object isn't set up for it yet
-        if (isNewObjectData(node) && node.data !== originalUrl) {
+        // the application has set a new data (maybe the same url again), the object isn't
+        // set up for it yet
+        if (isNewObjectData(node)) {
             node._vdrPendingSpeed = speed;
             return true;
         }
@@ -1123,6 +1187,11 @@ function addVideoNodeTypeObject(node, originalUrl) {
     }
 }
 
+// the end of the transparent video, "ended" of the element may tell the one of VDR
+function _vdrNativeEnded(video) {
+    return Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'ended').get.call(video);
+}
+
 function _vdrDispatch(video, type) {
     let event = new Event(type);
     event._vdrSynthetic = true;
@@ -1137,7 +1206,7 @@ function html5VdrStatus(video, position, state) {
     }
 
     // the transparent video may end before the real video, keep the time running
-    if (video.ended && state === VDR_STATE_PLAYING) {
+    if (_vdrNativeEnded(video) && state === VDR_STATE_PLAYING) {
         _vdrDispatch(video, 'timeupdate');
     }
 
@@ -1148,9 +1217,14 @@ function html5VdrStatus(video, position, state) {
     vdr.state = state;
 
     if (state === VDR_STATE_ENDED && !video._vdrEnded) {
+        let pauseHidden = video._vdrPauseHidden;
+        video._vdrPauseHidden = false;
         video._vdrEnded = true;
         if (!video.paused) {
             video.pause();
+        } else if (pauseHidden) {
+            // the transparent video has ended earlier
+            _vdrDispatch(video, 'pause');
         }
         _vdrDispatch(video, 'ended');
         window.stop_video_quirk();
@@ -1163,7 +1237,8 @@ function html5VdrStatus(video, position, state) {
 
 // The transparent video ends after its own duration, maybe before VDR has shown the
 // end of the real video. Hide its 'pause' and 'ended' events from the application
-// (capture phase at window runs before all listeners at the element).
+// (capture phase at window runs before all listeners at the element). html5VdrStatus
+// sends them with the end of the real video.
 ['pause', 'ended'].forEach((type) => {
     window.addEventListener(type, (e) => {
         let t = e.target;
@@ -1171,11 +1246,22 @@ function html5VdrStatus(video, position, state) {
             return;
         }
 
-        if (t._vdrStatus.active && t.ended) {
+        if (t._vdrStatus.active && _vdrNativeEnded(t)) {
+            if (type === 'pause') {
+                t._vdrPauseHidden = true;
+            }
             e.stopImmediatePropagation();
         }
     }, true);
 });
+
+// A seek back after the end of the transparent video: it has to run again.
+window._vdrSeekAfterEnd = function (video) {
+    if (video._vdrPauseHidden) {
+        video._vdrPauseHidden = false;
+        video.play().catch(() => {});
+    }
+};
 
 // The HTML5 video element VDR plays the video of (see addVideoNodeTypeVideo).
 function _vdrIsActiveVideo(video) {
@@ -1190,10 +1276,33 @@ function _vdrStopActiveVideo(reason) {
     window.cefStopVideo();
 }
 
+// --- for html5video.js ---
+
+// the start position of a live stream (seconds)
+window._vdrHtml5Ready = (url) => checkMpd(url);
+
+window._vdrHtml5Attach = function (video, position) {
+    video._vdrStatus = new VdrStatus();
+    video._vdrStatus.base = position * 1000;
+    video._vdrEnded = false;
+    video._vdrPauseHidden = false;
+    window._vdrActiveVideo = video;
+    window._vdrActiveMedia = (pos, state) => html5VdrStatus(video, pos, state);
+    return window._vdrActiveMedia;
+};
+
+window._vdrStopHtml5 = function (video) {
+    if (_vdrIsActiveVideo(video)) {
+        _vdrStopActiveVideo("the application ended the video");
+    }
+};
+
 // ZDF leaves its player by pausing the video and moving to another route, the
 // video element stays. On a TV the pages then cover the paused video; here VDR
 // kept showing it and the video quirk kept the pages hidden, so the application
 // was gone until the next video. Stop the video once the player is left.
+// Only the new interface (new-hbbtv.zdf.de) has routes. The old one (/zdfm3/) removes
+// its video, there a paused video must not be stopped.
 function _vdrZdfInPlayer() {
     return document.location.pathname.startsWith("/video/");
 }
@@ -1204,7 +1313,7 @@ function _vdrZdfCheckLeftPlayer() {
         return;
     }
 
-    if (!document.location.toString().includes("hbbtv.zdf.de") || !_vdrZdfQuirks()) {
+    if (!document.location.hostname.endsWith("new-hbbtv.zdf.de") || !_vdrZdfQuirks()) {
         return;
     }
 
@@ -1231,6 +1340,7 @@ function addVideoNodeTypeVideo(node, url) {
     // a new video, a new status
     node._vdrStatus = new VdrStatus();
     node._vdrEnded = false;
+    node._vdrPauseHidden = false;
     window._vdrActiveMedia = (position, state) => html5VdrStatus(node, position, state);
 
     // ZDF inserts a new video element for the next video and only then empties
@@ -1279,6 +1389,7 @@ function addVideoNodeTypeVideo(node, url) {
             window.cefSeekVideo(String(value));
 
             currentTime.set.call(node, value);
+            window._vdrSeekAfterEnd(node);
         }
     });
 
@@ -1435,10 +1546,10 @@ function addVideoNodeTypeVideo(node, url) {
         video.playState = _VDR_PLAY_STATES.playing;
     }, false);
 
-    video && video.addEventListener && video.addEventListener('pause', function () {
+    video && video.addEventListener && video.addEventListener('pause', function (e) {
         console.log("video tag pause");
         video.playState = _VDR_PLAY_STATES.paused;
-        if (!_vdrIsActiveVideo(video)) {
+        if (e._vdrSynthetic || !_vdrIsActiveVideo(video)) {
             return;
         }
         console.log("window.cefPauseVideo()");
@@ -1603,7 +1714,11 @@ function checkRemovedObjectNode(summary) {
             node.stop();
         } else if (_vdrIsActiveVideo(node)) {
             // the same for a HTML5 video element, nothing else ends its video
-            _vdrStopActiveVideo("the video element was removed");
+            if (node._vdrHtml5) {
+                window._vdrHtml5.release(node);
+            } else {
+                _vdrStopActiveVideo("the video element was removed");
+            }
         }
     });
 }

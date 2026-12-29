@@ -189,6 +189,20 @@
         return false;
     };
 
+    // the browser knows the applications of the AIT
+    function applicationExists(channelId, appId) {
+        try {
+            let request = new XMLHttpRequest();
+            request.open("GET", window.location.origin + "/__vdrapp__/" + channelId + "/" + appId, false);
+            request.send();
+            return request.status !== 404;
+        } catch (e) {
+            // e.g. forbidden by the page: try to start the application
+            console.log("createApplication: " + e);
+            return true;
+        }
+    }
+
     Application.prototype.createApplication = function (uri, createChild) {
         var newLocation = uri;
 
@@ -210,6 +224,11 @@
                 let appid = parseInt(app[2], 16).toString();
                 let channelId = window.HBBTV_POLYFILL_NS.currentChannel.channelId;
                 let args = (app[3] ? app[3] : "");
+
+                if (!applicationExists(channelId, appid)) {
+                    console.log("createApplication: unknown application " + uri);
+                    return null;
+                }
 
                 window.cefStartApp(channelId, appid, args);
                 return new Application(document);
@@ -240,6 +259,11 @@
 
     window.Application = Application;
 
+    // e.g. "Joyn beenden": only the application ends, not the browser
+    window.close = function () {
+        Application.prototype.destroyApplication.call({});
+    };
+
     // 7.3.1  The application/oipfConfiguration embedded object --------------------
     window.oipfConfiguration = window.oipfConfiguration || {};
 
@@ -255,6 +279,19 @@
     oipfConfiguration.configuration.preferredUILanguage = 'DEU';
     oipfConfiguration.configuration.countryId = 'DEU';
 
+    // TS 102 796 A.2.20: applications are allowed to select subtitles and audio description.
+    // There is no time-shift with a synchronized application.
+    oipfConfiguration.configuration.subtitlesEnabled = true;
+    oipfConfiguration.configuration.audioDescriptionEnabled = true;
+    oipfConfiguration.configuration.timeShiftSynchronized = false;
+    // "#3": no identifier, denied by the settings of the terminal
+    oipfConfiguration.configuration.deviceId = '#3';
+    oipfConfiguration.configuration.requestAccessToDistinctiveIdentifier = function (callback) {
+        if (typeof callback === 'function') {
+            setTimeout(() => callback(false), 0);
+        }
+    };
+
     //oipfConfiguration.configuration.regionId = 0;
     //oipfConfiguration.localSystem = {};
     oipfConfiguration.getText = function (key) {
@@ -268,8 +305,9 @@
     // we don't have a local storage
     // var storedCapabilities = window.localStorage.getItem('tvViewer_capabilities'); // FIXME: use tvViewer_caps object
     var storedCapabilities = null;
-    // Only claim what really works: no DRM (CI+, Marlin, ...), no PVR, no UHD decoding.
-    // Applications choose their streams by these capabilities.
+    // Only claim what really works: no DRM (CI+, Marlin, ...), no PVR.
+    // Applications choose their streams by these capabilities. UHD is always announced:
+    // e.g. ZDF offers its UHD videos and the choice of the quality only with this profile.
     var currentCapabilities = storedCapabilities ||
         '<profilelist>' +
         '<ui_profile name="OITF_HD_UIPROF+META_SI+META_EIT+TRICKMODE">' +
@@ -289,6 +327,7 @@
         '<video_profile name=\"TS_AVC_HD_25_HEAAC\" type=\"video/mpeg\"/>' +
         '<video_profile name=\"MP4_AVC_SD_25_HEAAC\" type=\"video/mp4\"/>' +
         '<video_profile name=\"MP4_AVC_HD_25_HEAAC\" type=\"video/mp4\"/>' +
+        '<video_profile name=\"MP4_HEVC_UHD_25_HEAAC\" type=\"video/mp4\"/>' +
         '<video_profile name=\"MP4_AVC_SD_25_HEAAC\" type=\"video/mp4\" transport=\"dash\"/>' +
         '<video_profile name=\"MP4_AVC_HD_25_HEAAC\" type=\"video/mp4\" transport=\"dash\"/>' +
         '</profilelist>';

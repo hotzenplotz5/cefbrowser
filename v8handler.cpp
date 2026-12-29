@@ -1,8 +1,5 @@
 #include <chrono>
-#include <thread>
 #include <atomic>
-#include <mutex>
-#include <condition_variable>
 
 #include "v8handler.h"
 #include "logger.h"
@@ -16,51 +13,42 @@ std::atomic<bool> videoMse(false);
 
 // A stopped video keeps the VDR player for 5 seconds. A new video in this time
 // resets the player instead of starting a new one (no flicker between two videos).
-static std::mutex videoMutex;
-static std::condition_variable videoCondition;
-static bool stopPending = false;        // a stop thread waits for a new video
-static bool takenOver = false;          // a new video has taken the player
-static uint64_t stopGeneration = 0;
+// The browser process waits and stops the player (BrowserClient): this process may
+// end before, with the page. Take the player over only as long as it is certainly there.
+static const auto TAKE_OVER_TIME = std::chrono::milliseconds(4500);
+static bool stopPending = false;        // render thread only
+static std::chrono::steady_clock::time_point stopTime;
 
-void V8Handler::stopVdrVideo(uint64_t generation) {
-    std::unique_lock<std::mutex> lock(videoMutex);
+// The next video of a new page never takes over the player of the old page.
+// The browser process stops a video which the old page has left running. The message
+// comes from here, because it has to arrive before those of the videos of the new page.
+void V8Handler::NewPage(CefRefPtr<CefFrame> frame) {
+    stopPending = false;
+    frame->SendProcessMessage(PID_BROWSER, CefProcessMessage::Create("NewPage"));
+}
 
-    videoCondition.wait_for(lock, std::chrono::seconds(5), [generation] {
-        return takenOver || generation != stopGeneration;
-    });
+// Before the requests to the transcoder, they may take a while. The stop must not
+// come in between. Returns true if the video takes over the player of the stopped one.
+bool V8Handler::prepareVideo() {
+    bool takeOver = stopPending && std::chrono::steady_clock::now() - stopTime < TAKE_OVER_TIME;
+    stopPending = false;
 
-    // a later stop has its own thread
-    if (generation != stopGeneration) {
-        return;
-    }
+    sendMessageToProcess("VideoPrepare");
+    return takeOver;
+}
 
-    if (!takenOver) {
-        DEBUG("Thread stopVdrVideo, stopVideo");
-        stopPending = false;
-
-        // under the lock: a new video waits until VDR has stopped the player
-        vdrClient->StopVideo();
-    }
-
-    takenOver = false;
+// no new video, the player of the stopped one has still to be stopped
+void V8Handler::videoFailed() {
+    sendMessageToProcess("VideoFailed");
 }
 
 bool V8Handler::startVdrVideo(bool mse, bool playerReset) {
-    std::lock_guard<std::mutex> lock(videoMutex);
-
-    bool reset = playerReset;
-    if (stopPending) {
-        DEBUG("startVdrVideo: take over the player of the stopped video");
-        stopPending = false;
-        takenOver = true;
-        reset = true;
-        videoCondition.notify_all();
-    }
-
-    if (reset) {
-        return vdrClient->ResetVideo(videoInfo, mse);
-    }
-    return vdrClient->StartVideo(videoInfo, mse);
+    // Preserve the Suite consumer acknowledgement before starting the producer.
+    bool started = playerReset ? vdrClient->ResetVideo(videoInfo, mse)
+                               : vdrClient->StartVideo(videoInfo, mse);
+    if (started)
+        sendMessageToProcess("VideoStarted");
+    return started;
 }
 
 V8Handler::V8Handler(BrowserParameter bParam) : bParam(bParam)
@@ -147,7 +135,7 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
             auto mpdStart = mpdStartParam.get()->GetIntValue();
 
             // if video is pause, then some special handling is necessary
-            bool playerReset = false;
+            bool playerReset = prepareVideo();
             if (isVideoPaused) {
                 std::string reason = "Javascript StopVideo (Start after Pause)";
                 transcoderClient->Stop(streamId, reason);
@@ -164,12 +152,19 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
             // videoInfo is not touched by a failed request, don't keep the old value
             oldVideoInfo = videoInfo;
             videoInfo.clear();
-            if (!transcoderClient->Probe(videoInfo, url, cookies, referer, userAgent, bParam.browserIp, std::to_string(bParam.browserPort), bParam.vdrIp, std::to_string(bParam.vdrPort), std::to_string(now))) {
+            int probeCode = 0;
+            if (!transcoderClient->Probe(videoInfo, url, cookies, referer, userAgent, bParam.browserIp, std::to_string(bParam.browserPort), bParam.vdrIp, std::to_string(bParam.vdrPort), std::to_string(now), &probeCode)) {
                 videoInfo.clear();
             }
 
             if (videoInfo.empty()) {
-                ERROR("Probe failed: Wrong video URL, a server error or another error.");
+                ERROR("Probe failed: Wrong video URL, a server error or another error ({}).", probeCode);
+
+                // The transcoder reports the error of an A/V object as 600 + error, an old one always 401.
+                // Without an answer of the transcoder the reason is unknown (2).
+                int videoError = probeCode >= 600 && probeCode <= 607 ? probeCode - 600 : (probeCode == 0 ? 2 : 5);
+                CefV8Context::GetCurrentContext()->GetGlobal()->SetValue("_vdrVideoError", CefV8Value::CreateInt(videoError), V8_PROPERTY_ATTRIBUTE_NONE);
+                videoFailed();
                 retval = CefV8Value::CreateNull(); // javascript sets the error state
                 return true;
             }
@@ -181,13 +176,6 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
                 INFO("--> Video format equal");
             }
 
-            if (videoInfo.empty()) {
-                // transcoder not available
-                ERROR("Probe failed: Transcoder not available, wrong video URL or another error.");
-                retval = CefV8Value::CreateNull(); // javascript sets the error state
-                return true;
-            }
-
             // Probe prepares the transparent clock video but does not send TS.
             // Establish the VDR consumer/revision before starting its producer,
             // otherwise the initial PAT/PMT and reference pictures can be lost.
@@ -195,6 +183,7 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
                 transcoderClient->Stop(streamId, "VDR video start failed");
                 vdrClient->StopVideo();
                 ERROR("Unable to prepare VDR video receiver");
+                videoFailed();
                 retval = CefV8Value::CreateNull();
                 return true;
             }
@@ -203,7 +192,8 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
                 transcoderClient->Stop(streamId, "StreamUrl failed");
                 vdrClient->StopVideo();
                 ERROR("Unable to send request to transcoder");
-                retval = CefV8Value::CreateNull();
+                videoFailed();
+                retval = CefV8Value::CreateNull(); // javascript sets the error state
                 return true;
             }
         }
@@ -231,7 +221,7 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
             duration = arg(1)->GetStringValue().ToString();
         }
 
-        bool playerReset = false;
+        bool playerReset = prepareVideo();
         if (isVideoPaused) {
             std::string reason = "Javascript StopVideo (Start after Pause)";
             transcoderClient->Stop(streamId, reason);
@@ -250,6 +240,7 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
 
         if (videoInfo.empty()) {
             ERROR("MseStart failed: Transcoder not available or another error.");
+            videoFailed();
             retval = CefV8Value::CreateNull();
             return true;
         }
@@ -258,6 +249,7 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
             transcoderClient->Stop(streamId, "VDR MSE video start failed");
             vdrClient->StopVideo();
             ERROR("Unable to prepare VDR MSE video receiver");
+            videoFailed();
             retval = CefV8Value::CreateNull();
             return true;
         }
@@ -274,21 +266,10 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
 
         DEBUG("V8Handler::Execute: Trancoder finished {}", name.ToString());
 
-        uint64_t generation;
-        {
-            std::lock_guard<std::mutex> lock(videoMutex);
-            stopPending = true;
-            takenOver = false;
-            generation = ++stopGeneration;
-        }
-        videoCondition.notify_all();
-
-        // the detached thread keeps a reference, the handler may be released meanwhile (page change)
-        CefRefPtr<V8Handler> self(this);
-        std::thread stopThread([self, generation]() { self->stopVdrVideo(generation); });
-        stopThread.detach();
-
-        DEBUG("V8Handler::Execute: Thread started {}", name.ToString());
+        // the browser process stops the player if no new video follows
+        stopPending = true;
+        stopTime = std::chrono::steady_clock::now();
+        sendMessageToProcess("VideoStopped");
 
         retval = CefV8Value::CreateBool(true);
         return true;
@@ -441,8 +422,10 @@ bool V8Handler::Execute(const CefString &name, CefRefPtr<CefV8Value> object, con
         return true;
     } else if (name == "SetChannel") {
         // setChannel() of video/broadcast: channel id, onid, tsid, sid. VDR switches synchronously.
+        // nextChannel(), prevChannel(): the direction (1, -1) as 5th parameter
         bool result = vdrClient->SwitchChannel(arg(0)->IsString() ? arg(0)->GetStringValue().ToString() : "",
-                                               arg(1)->GetIntValue(), arg(2)->GetIntValue(), arg(3)->GetIntValue());
+                                               arg(1)->GetIntValue(), arg(2)->GetIntValue(), arg(3)->GetIntValue(),
+                                               arg(4)->IsInt() ? arg(4)->GetIntValue() : 0);
         retval = CefV8Value::CreateBool(result);
         return true;
     } else if (name == "StreamEventFilter") {

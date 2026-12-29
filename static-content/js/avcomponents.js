@@ -49,6 +49,11 @@ function _vdrEncoding(codec) {
     }
 }
 
+// OIPF/TS 102 796 A.2.23: the main channels without the low frequency channel (5 for 5.1)
+function _vdrMainChannels(channels) {
+    return channels === 6 ? 5 : channels === 8 ? 7 : (channels || 2);
+}
+
 window.addComponentFunctions = function (node, isBroadcast) {
     if (node._vdrComponents) {
         return;
@@ -62,6 +67,12 @@ window.addComponentFunctions = function (node, isBroadcast) {
     // the first audio track is active, subtitles are off
     let activeAudio = 0;
     let activeSubtitle = -1;
+
+    // a new video starts with its default tracks
+    node._vdrResetComponents = function () {
+        activeAudio = 0;
+        activeSubtitle = -1;
+    };
 
     function components(type) {
         let tracks = _vdrReadTracks(isBroadcast);
@@ -89,7 +100,7 @@ window.addComponentFunctions = function (node, isBroadcast) {
                     encrypted: false,
                     language: a.language || "",
                     audioDescription: !!a.audioDescription,
-                    audioChannels: a.channels || 2,
+                    audioChannels: _vdrMainChannels(a.channels),
                     _index: i
                 });
             });

@@ -80,6 +80,14 @@ It's up to you to decide what you want to use and test ;)
          port (e.g. 9222). Disabled by default.
 -m / --measure Logs (level info) the time from a key to the frame at VDR
          and every 5 seconds statistics of the OSD transfer.
+-j / --joyncommand </path/to/command> VDR can't show videos with DRM. With this
+         option the ones of Joyn are shown on the same device instead of VDR: the
+         application leaves its player and the command is called. Its parameters are
+         the url and the title of the page, the url of the manifest and the length of
+         the video in seconds (empty if unknown). Live streams aren't supported.
+         config/joyn-kodi.py is the command for VDR*ELEC: it detaches the output
+         device of VDR, plays the video in Kodi and returns to VDR when the video is
+         stopped. The requirements are described in the script.
 ```
 
 ### Logging
@@ -132,3 +140,17 @@ Adapt the configuration file ```/storage/.config/vdropt/sockets.ini``` according
 reboot
 
 - Choose a channel in VDR and goto Menu/Web. Wait or press directly the red button.
+
+## joyn
+DRM Videos will be played in Kodi, Non-DRM Videos in VDR as usual.
+(currently tested only in CoreELEC-22 with an odroid N2+)
+
+- Start Kodi
+- Install kodinerds repository (https://repo.kodinerds.net/) in Kodi.
+- Install joyn Addon from kodinerds repository.
+- Start a video in joyn to install/configure widevine
+- Many videos needs a registration in Joyn. This needs to be done twice: 
+  in cefbrowser and also in Kodi
+
+### Pitfalls:
+- The useragent.ini could contain a too old useragent. Then joyn will not be available.

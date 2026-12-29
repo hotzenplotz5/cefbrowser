@@ -13,9 +13,20 @@
 #include "trackinginterception.h"
 #include "statichandler.h"
 #include "mserequest.h"
+#include "apprequest.h"
+#include "drminterception.h"
+#include "include/base/cef_callback.h"
+#include "include/wrapper/cef_closure_task.h"
 
 #define QOI_IMPLEMENTATION
 #include "qoi.h"
+
+// a new video in this time takes over the VDR player of the stopped one (V8Handler)
+#define STOP_VIDEO_DELAY 5000
+
+// The new video is requested from the transcoder. If the page is left meanwhile,
+// nobody reports the result.
+#define PREPARE_VIDEO_TIMEOUT 60000
 
 #define ONPAINT_MEASURE_TIME 0
 
@@ -121,6 +132,22 @@ void BrowserClient::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
 
     CefRefPtr<DevToolsMessageObserver> devToolsObserver = new DevToolsMessageObserver();
     registration = browser->GetHost()->AddDevToolsMessageObserver(devToolsObserver);
+}
+
+// window.close() of a page must not close the only browser, nothing creates a new one.
+// HbbTV pages never get here, the polyfill ends the application instead.
+bool BrowserClient::DoClose(CefRefPtr<CefBrowser> browser) {
+    LOG_CURRENT_THREAD();
+
+    CefRefPtr<CefBrowser> current = getCurrentBrowser();
+    if (!current || !browser->IsSame(current)) {
+        // cefbrowser is being stopped
+        return false;
+    }
+
+    INFO("The page wants to close the browser, load the blank page instead");
+    CefPostTask(TID_UI, base::BindOnce(&BrowserClient::loadUrl, CefRefPtr<BrowserClient>(this), browser, std::string(BLANK_PAGE)));
+    return true;
 }
 
 void BrowserClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
@@ -231,11 +258,77 @@ bool BrowserClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefR
         } else {
             ERROR("BrowserClient::OnProcessMessageReceived: StartApp without channelId or appId");
         }
+    } else if (message->GetName().ToString() == "VideoStopped") {
+        // the page has stopped the transcoder
+        videoRunning = false;
+        stopTranscoder = false;
+        scheduleStopVdrVideo(STOP_VIDEO_DELAY);
+        return true;
+    } else if (message->GetName().ToString() == "VideoPrepare") {
+        if (stopPending) {
+            scheduleStopVdrVideo(PREPARE_VIDEO_TIMEOUT);
+        }
+        return true;
+    } else if (message->GetName().ToString() == "VideoFailed") {
+        if (stopPending) {
+            scheduleStopVdrVideo(STOP_VIDEO_DELAY);
+        }
+        return true;
+    } else if (message->GetName().ToString() == "VideoStarted") {
+        cancelStopVdrVideo();
+        videoRunning = true;
+        return true;
+    } else if (message->GetName().ToString() == "NewPage") {
+        videoPageLeft();
+        return true;
     } else if (message->GetName().ToString() == "SetDirtyOSD") {
         browser->GetHost()->Invalidate(PET_VIEW);
     }
 
     return false;
+}
+
+// The page may be left while the time runs, and its renderer process ends with it.
+// So the browser process waits.
+void BrowserClient::scheduleStopVdrVideo(int delayMs) {
+    stopPending = true;
+    CefPostDelayedTask(TID_UI, base::BindOnce(&BrowserClient::stopVdrVideo, CefRefPtr<BrowserClient>(this), ++stopGeneration), delayMs);
+}
+
+void BrowserClient::stopVdrVideo(uint64_t generation) {
+    if (!stopPending || generation != stopGeneration) {
+        return;
+    }
+
+    DEBUG("BrowserClient::stopVdrVideo");
+    stopPending = false;
+
+    if (stopTranscoder) {
+        stopTranscoder = false;
+        std::string reason = "the page has been left";
+        transcoderClient->Stop(streamId, reason);
+    }
+
+    vdrClient->StopVideo();
+}
+
+void BrowserClient::cancelStopVdrVideo() {
+    stopPending = false;
+    stopTranscoder = false;
+    ++stopGeneration;
+}
+
+// The new page may start a video at once, and the transcoder replaces the stream then.
+// Stopping it here could hit the new one, so it is stopped together with the VDR player.
+void BrowserClient::videoPageLeft() {
+    if (!videoRunning) {
+        return;
+    }
+
+    DEBUG("BrowserClient::videoPageLeft: the video is still running");
+    videoRunning = false;
+    stopTranscoder = true;
+    scheduleStopVdrVideo(STOP_VIDEO_DELAY);
 }
 
 void BrowserClient::loadUrl(CefRefPtr<CefBrowser> browser, const std::string& url) {
@@ -245,6 +338,8 @@ void BrowserClient::loadUrl(CefRefPtr<CefBrowser> browser, const std::string& ur
     //  Bei manchen Seiten (z.B. ARD/Tagesschau) ist bei einem Wechsel des Videos innerhalb Seite kein StopVideo/Videofullscreen nötig.
     //  Es reicht, den Transcoder zu stoppen, obwohl selbst das muss nicht sein - denke ich - da der Transcoder das selbst managed.
 
+    cancelStopVdrVideo();
+    videoRunning = false;
     vdrClient->StopVideo();
 
     std::string reason = "BrowserClient::loadUrl";
@@ -273,6 +368,20 @@ CefRefPtr<CefResourceRequestHandler> BrowserClient::GetResourceRequestHandler(Ce
     /* MSE segments of the page, never sent to the server */
     if (MseRequest::IsMseRequest(url)) {
         return new MseRequest(bParam);
+    }
+
+    /* createApplication() asks for an application of the AIT, never sent to the server */
+    if (AppRequest::IsAppRequest(url)) {
+        return new AppRequest();
+    }
+
+    /* videos with DRM of Joyn, they are played by another player instead of VDR */
+    if (!bParam.joyn_command.empty() && !is_navigation && DrmInterception::IsManifest(request)) {
+        auto mainFrame = browser ? browser->GetMainFrame() : nullptr;
+        std::string page = mainFrame ? mainFrame->GetURL().ToString() : "";
+        if (DrmInterception::IsJoynVideo(page, url)) {
+            return new DrmInterception(bParam.joyn_command, page, CurrentPageTitle());
+        }
     }
 
     bool blockThis = TrackingInterception::IsTracker(url);
@@ -399,6 +508,11 @@ CefRefPtr<CefResourceRequestHandler> BrowserClient::GetResourceRequestHandler(Ce
         return new HttpInterception(bParam.static_path, blockThis, pool);
     }
 
+    /* a server which redirects https to http, although Chromium allows only https */
+    if (HttpOnlyInterception::IsHttpOnly(url)) {
+        return new HttpOnlyInterception();
+    }
+
     TRACE("No special handler for request URL: {}", url);
 
     return nullptr;
@@ -418,6 +532,7 @@ bool BrowserClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefF
 
 void BrowserClient::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status, int error_code, const CefString& error_string) {
     CRITICAL("[Crash] Render process terminated, errorcode: {}, error message: {}", error_code, error_string.ToString());
+    videoPageLeft();
 }
 
 static std::mutex pageTitleMutex;

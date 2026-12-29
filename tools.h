@@ -36,6 +36,9 @@ typedef struct BrowserParameter {
     bool bindAll;
     bool measure = false;
 
+    // called for a video with DRM of Joyn, empty: no special handling
+    std::string joyn_command;
+
     image_type_enum image_type;
 } BrowserParameter;
 

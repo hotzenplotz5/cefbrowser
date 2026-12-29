@@ -15,6 +15,12 @@
     const MSE_PATH = '/__vdrmse__/';
     const SUPPORTED_CODECS = /^(avc1|avc3|hev1|hvc1|mp4a|ac-3|ec-3)(\.|$)/i;
     const RANGE_GAP = 0.1;      // ranges closer than this are merged (seconds)
+    // a jump of the media time, the mode 'sequence' closes it (seconds)
+    const SEQUENCE_GAP = 0.1;
+    const STALE_MARGIN = 1;     // distance of the stale ranges to the seek position (seconds)
+    const START_GAP = 1;        // audio and video of a segment start at most this far apart (seconds)
+    const TIME_BASE = 10;       // added to the times VDR gets, they must not become negative (seconds)
+    const NUDGE = 0.5;          // shorter seeks are attempts of the player to get over a stall (seconds)
     const RETRY_DELAY = 500;    // the transcoder buffer is full (ms)
 
     const log = (msg) => console.log('[mse] ' + msg);
@@ -159,11 +165,21 @@
     class Mp4Times {
         constructor() {
             this.tracks = new Map();   // track id -> { timescale, defaultDuration }
+            this.pending = null;       // the beginning of an incomplete box
+            this.skip = 0;             // bytes until the next box
+            this.data = null;          // the last segment as it has to be sent
+            this.decodeTimes = [];     // the decode times in it: { pos, version, timescale }
+        }
+
+        // a new segment follows, the last one is incomplete
+        reset() {
             this.pending = null;
+            this.skip = 0;
         }
 
         parse(bytes) {
             let data = bytes;
+            this.decodeTimes = [];
             if (this.pending) {
                 data = new Uint8Array(this.pending.length + bytes.length);
                 data.set(this.pending, 0);
@@ -174,7 +190,11 @@
             const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
             let span = null;
 
-            const consumed = readBoxes(view, 0, data.length, (type, s, e) => {
+            // the rest of the box at the end of the previous segment
+            const start = Math.min(this.skip, data.length);
+            this.skip -= start;
+
+            const consumed = readBoxes(view, start, data.length, (type, s, e) => {
                 if (type === 'moov') {
                     this.parseInit(view, s, e);
                 } else if (type === 'moof') {
@@ -185,15 +205,42 @@
                 }
             });
 
-            // only the headers are needed, keep at most an incomplete moof
-            if (consumed < data.length) {
-                const rest = data.subarray(consumed);
-                if (rest.length >= 8 && String.fromCharCode(rest[4], rest[5], rest[6], rest[7]) === 'moof' && rest.length < 1024 * 1024) {
-                    this.pending = rest.slice();
+            this.data = data;
+
+            // The segment ends within a box. Keep its beginning back until the rest follows
+            // if the content is needed or the type is still unknown, otherwise skip the rest.
+            const rest = data.length - consumed;
+            if (rest > 0) {
+                const size = rest >= 8 ? view.getUint32(consumed) : 0;
+                const type = rest >= 8 ? String.fromCharCode(...data.subarray(consumed + 4, consumed + 8)) : '';
+
+                if (rest < 8 || (size === 1 && rest < 16) || ((type === 'moof' || type === 'moov') && rest < 1024 * 1024)) {
+                    this.pending = data.slice(consumed);
+                    this.data = data.subarray(0, consumed);
+                } else {
+                    const length = size === 1 ? view.getUint32(consumed + 8) * 4294967296 + view.getUint32(consumed + 12) : size;
+                    this.skip = Math.max(length - rest, 0);
                 }
             }
 
             return span;
+        }
+
+        // Moves the times of the last segment. The transcoder doesn't know the timestampOffset:
+        // without it the times jump at the start of a new period (e.g. after the intro of
+        // Joyn), and so does the position reported by VDR.
+        shift(seconds) {
+            const view = new DataView(this.data.buffer, this.data.byteOffset, this.data.byteLength);
+            for (const t of this.decodeTimes) {
+                const add = Math.round(seconds * t.timescale);
+                if (t.version === 1) {
+                    const time = Math.max(view.getUint32(t.pos) * 4294967296 + view.getUint32(t.pos + 4) + add, 0);
+                    view.setUint32(t.pos, Math.floor(time / 4294967296));
+                    view.setUint32(t.pos + 4, time % 4294967296);
+                } else {
+                    view.setUint32(t.pos, Math.max(view.getUint32(t.pos) + add, 0));
+                }
+            }
         }
 
         parseInit(view, start, end) {
@@ -260,6 +307,8 @@
                 const decodeTime = view.getUint8(tfdt[0]) === 1
                     ? view.getUint32(tfdt[0] + 4) * 4294967296 + view.getUint32(tfdt[0] + 8)
                     : view.getUint32(tfdt[0] + 4);
+
+                this.decodeTimes.push({ pos: tfdt[0] + 4, version: view.getUint8(tfdt[0]), timescale: track.timescale });
 
                 let duration = 0;
                 let firstCto = null;
@@ -331,14 +380,21 @@
             this._type = type;
             this._index = index;
             this._ranges = [];
+            this._stale = false;       // the ranges are from before a seek, the data is gone
             this._times = new Mp4Times();
             this._updating = false;
             this._abortCount = 0;
             this._removed = false;
             this._video = /^\s*video\//i.test(type);
 
-            this.mode = 'segments';
-            this.timestampOffset = 0;
+            this._mode = 'segments';
+            this._offset = 0;
+            // mode 'sequence': where the next segment begins (null = after the last one),
+            // the end of the last one, and the same as time of the media data
+            this._groupStart = null;
+            this._groupEnd = 0;
+            this._mediaEnd = null;
+
             this.appendWindowStart = 0;
             this.appendWindowEnd = Infinity;
             this.audioTracks = [];
@@ -354,6 +410,50 @@
 
         get updating() {
             return this._updating;
+        }
+
+        get mode() {
+            return this._mode;
+        }
+
+        set mode(value) {
+            if (value !== 'segments' && value !== 'sequence') {
+                return;
+            }
+            if (value === 'sequence') {
+                this._groupStart = this._groupEnd;
+            }
+            this._mode = value;
+        }
+
+        get timestampOffset() {
+            return this._offset;
+        }
+
+        set timestampOffset(value) {
+            this._offset = Number(value) || 0;
+            if (this._mode === 'sequence') {
+                this._groupStart = this._offset;
+            }
+        }
+
+        // The offset of a segment. In the mode 'sequence' (e.g. Joyn) the times in the
+        // data don't count: timestampOffset is the position of the next segment, and
+        // the following ones are appended to it.
+        _offsetOf(span) {
+            if (this._mode === 'sequence') {
+                if (this._groupStart === null && this._mediaEnd !== null && Math.abs(span[0] - this._mediaEnd) > SEQUENCE_GAP) {
+                    this._groupStart = this._groupEnd;
+                }
+                if (this._groupStart !== null) {
+                    this._offset = this._groupStart - span[2];
+                    this._groupEnd = this._groupStart;
+                    this._groupStart = null;
+                }
+            }
+            this._mediaEnd = span[1];
+            this._groupEnd = Math.max(this._groupEnd, span[1] + this._offset);
+            return this._offset;
         }
 
         get buffered() {
@@ -392,12 +492,17 @@
             }
 
             const span = this._times.parse(bytes);
+            const offset = span ? this._offsetOf(span) : 0;
+            this._times.shift(offset + TIME_BASE);
             const abortCount = this._abortCount;
             const generation = ms._generation;
 
-            ms._send('append/' + this._index, bytes, generation).then((ok) => {
+            ms._send('append/' + this._index, this._times.data, generation).then((ok) => {
                 if (ok && span && generation === ms._generation) {
-                    const offset = this.timestampOffset || 0;
+                    if (this._stale) {
+                        this._stale = false;
+                        this._ranges = [];
+                    }
                     this._ranges = addRange(this._ranges, span[0] + offset, span[1] + offset);
                     ms._segmentAppended(this, span[2] + offset);
                 }
@@ -419,6 +524,16 @@
                 fire(this, ok ? 'update' : 'error');
                 fire(this, 'updateend');
             }, 0);
+        }
+
+        // A seek drops all data, but the player has to notice that: Shaka loads on from the
+        // old position if nothing at all is buffered anymore. Keep the ranges on one side of
+        // the new position until the player removes them or appends the first new segment.
+        _seekTo(time) {
+            const before = removeRange(this._ranges, time - STALE_MARGIN, Infinity);
+            this._ranges = before.length ? before : removeRange(this._ranges, 0, time + STALE_MARGIN);
+            this._stale = true;
+            this._times.reset();
         }
 
         remove(start, end) {
@@ -447,7 +562,10 @@
                 throw new DOMException('SourceBuffer has been removed', 'InvalidStateError');
             }
 
-            this._times.pending = null;
+            this._times.reset();
+            if (this._mode === 'sequence') {
+                this._groupStart = this._groupEnd;
+            }
             if (this._updating) {
                 this._abortCount++;
                 this._updating = false;
@@ -622,7 +740,7 @@
         _bufferedEnd() {
             let end = 0;
             for (const sb of this._buffers) {
-                if (sb._ranges.length) {
+                if (sb._ranges.length && !sb._stale) {
                     end = Math.max(end, sb._ranges[sb._ranges.length - 1][1]);
                 }
             }
@@ -632,9 +750,24 @@
         _buffered() {
             let ranges = null;
             for (const sb of this._buffers) {
-                ranges = ranges === null ? sb._ranges : intersectRanges(ranges, sb._ranges);
+                const r = sb._stale ? [] : sb._ranges;
+                ranges = ranges === null ? r : intersectRanges(ranges, r);
             }
             return ranges || [];
+        }
+
+        // the position of VDR in seconds
+        _position() {
+            const position = this._video._vdrStatus ? this._video._vdrStatus.position() : -1;
+            if (position < 0) {
+                return this._time;
+            }
+
+            // The audio of the first segment may start later than its video. A position
+            // before the buffered range is a gap for the player, it would seek.
+            const time = position / 1000;
+            const ranges = this._buffered();
+            return ranges.length && time < ranges[0][0] && ranges[0][0] - time < START_GAP ? ranges[0][0] : time;
         }
 
         _positionBuffer() {
@@ -751,8 +884,15 @@
             // in the sent data or its first segment follows
             const status = video._vdrStatus;
             const sb = this._positionBuffer();
-            if (status && status.elapsed < 0 && sb &&
+            if (status && status.elapsed < 0 && sb && !sb._stale &&
                 (sb._ranges.length === 0 || sb._ranges.some((r) => time >= r[0] - RANGE_GAP && time < r[1]))) {
+                return;
+            }
+
+            // The player pushes a stalled video a little. VDR plays on by itself, a reset
+            // would only throw the data away and start at an earlier segment.
+            if (status && status.elapsed >= 0 && Math.abs(time - this._position()) < NUDGE &&
+                this._buffered().some((r) => time >= r[0] && time < r[1])) {
                 return;
             }
 
@@ -761,8 +901,7 @@
             this._generation++;
             this._needBase = true;
             for (const b of this._buffers) {
-                b._ranges = [];
-                b._times.pending = null;
+                b._seekTo(time);
             }
 
             video._vdrEnded = false;
@@ -837,8 +976,7 @@
                 if (!ms) {
                     return nativeCurrentTime.get.call(this);
                 }
-                const position = this._vdrStatus ? this._vdrStatus.position() : -1;
-                return position >= 0 ? position / 1000 : ms._time;
+                return ms._position();
             },
             set(value) {
                 const ms = mediaSourceOf(this);
@@ -969,6 +1107,10 @@
         const started = ms._started;
         video._vdrMse = null;
         video._vdrMseUrl = null;
+        if (video._vdrMseSource) {
+            video._vdrMseSource._vdrMseVideo = null;
+            video._vdrMseSource = null;
+        }
         ms._close();
 
         if (started) {
@@ -1032,6 +1174,61 @@
             detach(this);
         }
         return nativeRemoveAttribute.apply(this, arguments);
+    };
+
+    // Players may add the URL as <source> element instead of setting src (Shaka, used by
+    // Joyn). The element is not inserted: the browser can't load the URL and would leave
+    // the media element without source, a play() before the first segment gets lost then.
+    function attachSource(video, node) {
+        if (!(node instanceof HTMLSourceElement)) {
+            return false;
+        }
+
+        const url = node.src;
+        const ms = objectUrls.get(url);
+        if (!ms) {
+            return false;
+        }
+
+        attach(video, ms, url);
+        if (mediaSourceOf(video) === ms) {
+            video._vdrMseSource = node;
+            node._vdrMseVideo = video;
+        }
+        return true;
+    }
+
+    const nativeAppendChild = Node.prototype.appendChild;
+    const nativeInsertBefore = Node.prototype.insertBefore;
+    const nativeRemoveChild = Node.prototype.removeChild;
+    const nativeAppend = Element.prototype.append;
+    const nativeRemove = Element.prototype.remove;
+
+    HTMLMediaElement.prototype.appendChild = function (node) {
+        return attachSource(this, node) ? node : nativeAppendChild.apply(this, arguments);
+    };
+
+    HTMLMediaElement.prototype.insertBefore = function (node) {
+        return attachSource(this, node) ? node : nativeInsertBefore.apply(this, arguments);
+    };
+
+    HTMLMediaElement.prototype.append = function (...nodes) {
+        nativeAppend.apply(this, nodes.filter((node) => !attachSource(this, node)));
+    };
+
+    HTMLMediaElement.prototype.removeChild = function (node) {
+        if (node && node._vdrMseVideo === this) {
+            detach(this);
+            return node;
+        }
+        return nativeRemoveChild.apply(this, arguments);
+    };
+
+    HTMLSourceElement.prototype.remove = function () {
+        if (this._vdrMseVideo) {
+            detach(this._vdrMseVideo);
+        }
+        nativeRemove.call(this);
     };
 
     URL.createObjectURL = function (object) {
