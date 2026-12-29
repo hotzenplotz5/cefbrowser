@@ -19,7 +19,13 @@ override_dh_auto_configure:
 	test -d subprojects/sqlite-amalgamation-3490100
 	test -d subprojects/thrift-0.24.0
 	test -d subprojects/tiny-process-library-4bf0e59e64f18d3080a1ce4e853775de2181e993
-	dh_auto_configure --buildsystem=meson -- -Darch=x86_64
+	# The application uses C++20. Keep CEF's wrapper and CPR on the same
+	# language mode: their public C++ headers cross translation units under LTO.
+	sed -i 's/-std=c++17/-std=c++20/g' subprojects/cef/cmake/cef_variables.cmake
+	sed -i "s/override_cpp = 'cpp_std=c++17'/override_cpp = 'cpp_std=c++20'/" subprojects/cpr-1.14.2/meson.build
+	grep -Fq -- '-std=c++20' subprojects/cef/cmake/cef_variables.cmake
+	grep -Fq "override_cpp = 'cpp_std=c++20'" subprojects/cpr-1.14.2/meson.build
+	dh_auto_configure --buildsystem=meson -- -Darch=x86_64 -Dcpp_std=c++20
 
 override_dh_auto_install:
 	install -d debian/cefbrowser/usr/lib/cefbrowser

@@ -1,3 +1,10 @@
+cefbrowser (0.1+git20261229.9b4fec1-1~ppa6) UNRELEASED; urgency=medium
+
+  * Align CEF wrapper and CPR compilation with the application's C++20
+    mode to address cross-translation-unit ODR warnings during LTO.
+
+ -- hotzenplotz5 <hotzenplotz5@gmx.de>  Tue, 29 Dec 2026 13:00:00 +0100
+
 cefbrowser (0.1+git20261229.9b4fec1-1~ppa5) UNRELEASED; urgency=medium
 
   * Merge upstream 9b4fec1, including the shared Thrift channel direction field.

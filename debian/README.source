@@ -36,3 +36,11 @@ The packaged service defaults to Full HD (1920x1080) via --zoom=1920.
 HbbTV applications retain their logical 1280x720 CSS coordinate system;
 CEF renders it with a device scale factor of 1.5. Local systemd overrides
 can still select another supported resolution.
+
+C++ language mode
+-----------------
+
+The Debian configure override aligns the bundled CEF C++ wrapper and CPR
+with the application's C++20 mode. Their public C++ types cross translation
+units, so a mixed C++17/C++20 LTO build can produce ODR warnings. LTO is not
+disabled by this adjustment.
