@@ -44,3 +44,7 @@ The Debian configure override aligns the bundled CEF C++ wrapper and CPR
 with the application's C++20 mode. Their public C++ types cross translation
 units, so a mixed C++17/C++20 LTO build can produce ODR warnings. LTO is not
 disabled by this adjustment.
+
+The CEF wrapper also uses RTTI, matching the application. This removes a
+compiler-mode mismatch across the CEF C++ class boundary; the bundled libcef.so
+binary itself is not rebuilt or altered by this adjustment.

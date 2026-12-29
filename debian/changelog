@@ -1,3 +1,10 @@
+cefbrowser (0.1+git20261229.9b4fec1-1~ppa7) UNRELEASED; urgency=medium
+
+  * Align CEF wrapper RTTI with the application to address the remaining
+    CEF virtual table ODR warnings under LTO.
+
+ -- hotzenplotz5 <hotzenplotz5@gmx.de>  Tue, 29 Dec 2026 16:00:00 +0100
+
 cefbrowser (0.1+git20261229.9b4fec1-1~ppa6) UNRELEASED; urgency=medium
 
   * Align CEF wrapper and CPR compilation with the application's C++20
